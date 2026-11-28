@@ -5,6 +5,16 @@ edition = "2024"
 
 [lib]
 name = "MidpointList_P"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aviutl2 = { version = "0.48", features = ["generic"] }
+aviutl2-eframe = "0.48"
+aviutl2_track_parser = { git = "https://github.com/sevenc-nanashi/aviutl2_track_parser" }
+parking_lot = "0.12"
+arboard = { version = "3", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
