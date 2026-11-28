@@ -1,0 +1,10 @@
+[package]
+name = "MidpointList_P"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "MidpointList_P"
+crate-type = ["cdylib"]
+
+[dependencies]
