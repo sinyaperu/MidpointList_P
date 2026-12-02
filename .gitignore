@@ -1,5 +1,6 @@
 /target
 Cargo.lock
+copy.bat
 *.pdb
 *.dll
 *.au2pkg
