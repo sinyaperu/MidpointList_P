@@ -121,6 +121,8 @@ fn draw_main_ui(app: &mut MidpointListApp, ui: &mut egui::Ui) {
         }
     });
 
+    ui.separator();
+
     if reload_requested {
         app.reload();
     }
@@ -129,15 +131,11 @@ fn draw_main_ui(app: &mut MidpointListApp, ui: &mut egui::Ui) {
         app.apply();
     }
 
-    ui.separator();
-
     ui.label(
         egui::RichText::new(&app.status)
             .small()
             .color(ui.visuals().weak_text_color()),
     );
-
-    ui.add_space(4.0);
 
     let Some(object) = app.loaded.as_mut() else {
         ui.label("対象オブジェクトが読み込まれていません。");
@@ -145,51 +143,6 @@ fn draw_main_ui(app: &mut MidpointListApp, ui: &mut egui::Ui) {
     };
 
     ui.label(egui::RichText::new(&object.label).strong());
-
-    ui.separator();
-
-    egui::CollapsingHeader::new("一括操作")
-        .id_salt("bulk_operations")
-        .default_open(false)
-        .show_unindented(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("加算");
-
-                ui.add(egui::TextEdit::singleline(&mut app.add_value).desired_width(65.0));
-
-                if ui.button("全項目に加算").clicked() {
-                    if let Ok(amount) = app.add_value.parse::<f64>() {
-                        if amount.is_finite() {
-                            for effect in &mut object.effects {
-                                for track in &mut effect.tracks {
-                                    add_to_track(track, amount);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("乗算");
-
-                ui.add(egui::TextEdit::singleline(&mut app.mul_value).desired_width(65.0));
-
-                if ui.button("全項目に乗算").clicked() {
-                    if let Ok(multiplier) = app.mul_value.parse::<f64>() {
-                        if multiplier.is_finite() {
-                            for effect in &mut object.effects {
-                                for track in &mut effect.tracks {
-                                    multiply_track(track, multiplier);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        });
-
-    ui.separator();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -219,34 +172,72 @@ fn draw_effect(
 
     let grouping_hover = style_color("GroupingHover", ui.visuals().widgets.hovered.bg_fill);
 
-    let title = egui::RichText::new(&effect.name)
-        .size(control_font_size)
-        .strong();
+    let title = &effect.name;
 
     egui::Frame::new().fill(grouping).show(ui, |ui| {
+        // ウィジェット間の縦方向の余白を0にする
+        ui.spacing_mut().item_spacing.y = 0.0;
+
         ui.set_min_width(ui.available_width());
 
-        ui.scope(|ui| {
-            let original_widgets = ui.visuals().widgets.clone();
+        let id = ui.make_persistent_id(("effect", effect.name.clone(), effect.index));
 
-            ui.visuals_mut().widgets.inactive.bg_fill = grouping;
-            ui.visuals_mut().widgets.hovered.bg_fill = grouping_hover;
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
 
-            egui::CollapsingHeader::new(title)
-                .id_salt(("effect", effect.name.clone(), effect.index))
-                .default_open(true)
-                .show_background(true)
-                .show_unindented(ui, |ui| {
-                    ui.visuals_mut().widgets = original_widgets;
+        // 見出し行全体をクリック可能にする
+        let header_height = 24.0;
 
-                    ui.add_space(2.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), header_height),
+            egui::Sense::click(),
+        );
 
-                    for track in &mut effect.tracks {
-                        draw_track_header(ui, track, control_font_size, edit_control_font_size);
-                    }
+        // クリックで開閉
+        if response.clicked() {
+            state.set_open(!state.is_open());
+            state.store(ui.ctx());
+        }
 
-                    ui.add_space(4.0);
-                });
+        // 背景色
+        let background = if response.hovered() {
+            grouping_hover
+        } else {
+            grouping
+        };
+
+        ui.painter().rect_filled(rect, 0.0, background);
+
+        // 開閉アイコン
+        let icon = if state.is_open() { "▼" } else { "▶" };
+
+        let icon_color = style_color("ButtonBody", ui.visuals().text_color());
+
+        ui.painter().text(
+            rect.left_center() + egui::vec2(8.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            egui::FontId::proportional(control_font_size),
+            icon_color,
+        );
+
+        // エフェクト名
+        ui.painter().text(
+            rect.left_center() + egui::vec2(25.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(control_font_size),
+            ui.visuals().text_color(),
+        );
+
+        // 本文
+        state.show_body_unindented(ui, |ui| {
+            for track in &mut effect.tracks {
+                ui.add(egui::Separator::default().spacing(0.0));
+
+                draw_track_header(ui, track, control_font_size, edit_control_font_size);
+            }
+            ui.add_space(2.0);
         });
     });
 }
@@ -261,37 +252,85 @@ fn draw_track_header(
     control_font_size: f32,
     edit_control_font_size: f32,
 ) {
-    let summary = if let (Some(first), Some(last)) = (track.points.first(), track.points.last()) {
-        if track.points.len() == 1 {
-            format!("{:.2}", first.value)
-        } else {
-            format!("{:.2} → {:.2}", first.value, last.value)
-        }
+    let title = track.item_name.clone();
+
+    // トラックバーの値を表示する概要
+    let summary = track
+        .points
+        .iter()
+        .map(|point| point.value.to_string())
+        .collect::<Vec<_>>()
+        .join(" → ");
+
+    let title_text = if summary.is_empty() {
+        title
     } else {
-        String::new()
+        format!("{}    {}", title, summary)
     };
 
-    let title = if summary.is_empty() {
-        egui::RichText::new(&track.item_name).size(control_font_size)
-    } else {
-        egui::RichText::new(format!("{}    {}", track.item_name, summary)).size(control_font_size)
-    };
+    // h2の開閉状態
+    let id = ui.make_persistent_id((
+        "track",
+        track.effect_name.clone(),
+        track.effect_index,
+        track.item_name.clone(),
+    ));
 
-    egui::CollapsingHeader::new(title)
-        .id_salt((
-            "track",
-            track.effect_name.clone(),
-            track.effect_index,
-            track.item_name.clone(),
-        ))
-        .default_open(false)
-        .show_unindented(ui, |ui| {
-            ui.add_space(3.0);
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
 
-            draw_track(ui, track, control_font_size, edit_control_font_size);
+    // h2のインデント
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
 
-            ui.add_space(5.0);
+        ui.vertical(|ui| {
+            // 見出し領域
+            let header_height = 24.0;
+
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), header_height),
+                egui::Sense::click(),
+            );
+
+            let grouping_hover = style_color("GroupingHover", ui.visuals().widgets.hovered.bg_fill);
+
+            // クリックで開閉
+            if response.clicked() {
+                state.set_open(!state.is_open());
+                state.store(ui.ctx());
+            }
+            // ホバー時の背景色
+            if response.hovered() {
+                ui.painter().rect_filled(rect, 0.0, grouping_hover);
+            }
+
+            // アイコン
+            let icon = if state.is_open() { "▼" } else { "▶" };
+            let icon_color = style_color("ButtonBody", ui.visuals().text_color());
+
+            ui.painter().text(
+                rect.left_center() + egui::vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                icon,
+                egui::FontId::proportional(control_font_size),
+                icon_color,
+            );
+
+            // トラックバー名
+            ui.painter().text(
+                rect.left_center() + egui::vec2(25.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                &title_text,
+                egui::FontId::proportional(control_font_size - 2.0),
+                ui.visuals().text_color(),
+            );
+
+            // 展開時の内容
+            state.show_body_unindented(ui, |ui| {
+                draw_track(ui, track, control_font_size, edit_control_font_size);
+            });
         });
+    });
 }
 
 // ==========================================================
@@ -310,7 +349,7 @@ fn draw_track(
     }
 
     // Control - 2px
-    let detail_font_size = (control_font_size - 2.0).max(1.0);
+    let detail_font_size = (control_font_size).max(1.0);
 
     // 中間点一覧
     let point_count = track.points.len();
