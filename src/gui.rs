@@ -169,7 +169,6 @@ fn draw_effect(
     edit_control_font_size: f32,
 ) {
     let grouping = style_color("Grouping", ui.visuals().widgets.inactive.bg_fill);
-
     let grouping_hover = style_color("GroupingHover", ui.visuals().widgets.hovered.bg_fill);
 
     let title = &effect.name;
@@ -185,7 +184,7 @@ fn draw_effect(
         let mut state =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
 
-        // 見出し行全体をクリック可能にする
+        // 見出し行全体をクリック対象にする
         let header_height = 24.0;
 
         let (rect, response) = ui.allocate_exact_size(
@@ -193,13 +192,13 @@ fn draw_effect(
             egui::Sense::click(),
         );
 
-        // クリックで開閉
+        // クリックで開閉する
         if response.clicked() {
             state.set_open(!state.is_open());
             state.store(ui.ctx());
         }
 
-        // 背景色
+        // ホバー状態に応じて見出しの背景色を切り替える
         let background = if response.hovered() {
             grouping_hover
         } else {
@@ -254,7 +253,7 @@ fn draw_track_header(
 ) {
     let title = track.item_name.clone();
 
-    // トラックバーの値を表示する概要
+    // トラックバー名の横に表示する現在値
     let summary = track
         .points
         .iter()
@@ -279,7 +278,7 @@ fn draw_track_header(
     let mut state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
 
-    // h2のインデント
+    // h2 全体を右に 8px インデントする
     ui.horizontal(|ui| {
         ui.add_space(8.0);
 
@@ -299,12 +298,13 @@ fn draw_track_header(
                 state.set_open(!state.is_open());
                 state.store(ui.ctx());
             }
+
             // ホバー時の背景色
             if response.hovered() {
                 ui.painter().rect_filled(rect, 0.0, grouping_hover);
             }
 
-            // アイコン
+            // 開閉アイコン
             let icon = if state.is_open() { "▼" } else { "▶" };
             let icon_color = style_color("ButtonBody", ui.visuals().text_color());
 
@@ -316,7 +316,7 @@ fn draw_track_header(
                 icon_color,
             );
 
-            // トラックバー名
+            // トラックバー名と現在値
             ui.painter().text(
                 rect.left_center() + egui::vec2(25.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -325,7 +325,7 @@ fn draw_track_header(
                 ui.visuals().text_color(),
             );
 
-            // 展開時の内容
+            // 編集UI
             state.show_body_unindented(ui, |ui| {
                 draw_track(ui, track, control_font_size, edit_control_font_size);
             });
@@ -348,10 +348,10 @@ fn draw_track(
         return;
     }
 
-    // Control - 2px
+    // 詳細ラベルのフォントサイズ
     let detail_font_size = (control_font_size).max(1.0);
 
-    // 中間点一覧
+    // 中間点ごとの値を表示・編集
     let point_count = track.points.len();
 
     for (index, point) in track.points.iter_mut().enumerate() {
@@ -364,13 +364,13 @@ fn draw_track(
                 format!("中間点 {}  ({}f)", index, point.frame)
             };
 
-            // h3：Control - 2px
+            // h3：詳細ラベル
             ui.add_sized(
                 [105.0, 22.0],
                 egui::Label::new(egui::RichText::new(label).size(detail_font_size)),
             );
 
-            // 数値入力：EditControl
+            // 数値入力：EditControlフォント
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.scope(|ui| {
                     ui.style_mut().override_font_id =
@@ -390,7 +390,7 @@ fn draw_track(
     ui.add_space(3.0);
     ui.separator();
 
-    // 値の操作
+    // 中間点の値の操作
     ui.horizontal_wrapped(|ui| {
         if ui.button("等間隔").clicked() && track.points.len() > 2 {
             let first = track.points.first().unwrap().value;
@@ -434,7 +434,7 @@ fn draw_track(
 
     ui.add_space(4.0);
 
-    // 移動方法：h3
+    // 移動方法
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("移動方法")
@@ -467,7 +467,7 @@ fn draw_track(
         }
     });
 
-    // 移動設定：h3
+    // 移動設定
     if let Some(setting) = &mut track.movement_setting {
         ui.horizontal(|ui| {
             ui.label(
