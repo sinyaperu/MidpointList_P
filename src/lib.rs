@@ -8,16 +8,40 @@ mod gui;
 mod model;
 mod track;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
 use aviutl2::AnyResult;
 use aviutl2::tracing;
-use aviutl2::generic::{GlobalEditHandle, GenericPlugin, GenericPluginTable, HostAppHandle};
+use aviutl2::generic::{
+    EventType, GenericPlugin, GenericPluginTable, GlobalEditHandle, HostAppHandle,
+};
+use aviutl2_eframe::egui;
 use parking_lot::Mutex;
 
 pub(crate) static EDIT_HANDLE: GlobalEditHandle = GlobalEditHandle::new();
 
+/// 本体イベントで立てる印。イベントコールバック内では本体の読み取りを行わない。
+pub(crate) static OBJECT_DIRTY: AtomicBool = AtomicBool::new(true);
+
+/// イベント発生時にGUIを再描画するためのContext。
+pub(crate) static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
+
+fn on_host_event() {
+    if !OBJECT_DIRTY.swap(true, Ordering::AcqRel) {
+        if let Some(ctx) = EGUI_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn init_logging() {
     use aviutl2::tracing::Level;
-    let level = if cfg!(debug_assertions) { Level::DEBUG } else { Level::INFO };
+    let level = if cfg!(debug_assertions) {
+        Level::DEBUG
+    } else {
+        Level::INFO
+    };
     let _ = aviutl2::tracing_subscriber::fmt()
         .with_max_level(level)
         .event_format(aviutl2::logger::AviUtl2Formatter)
@@ -34,13 +58,18 @@ impl GenericPlugin for MidpointListPlugin {
     fn new(_info: aviutl2::AviUtl2Info) -> AnyResult<Self> {
         init_logging();
         tracing::info!("MidpointList_P initialized");
-        Ok(Self { window: Mutex::new(None) })
+        Ok(Self {
+            window: Mutex::new(None),
+        })
     }
 
     fn plugin_info(&self) -> GenericPluginTable {
         GenericPluginTable {
             name: "MidpointList_P".to_string(),
-            information: format!("MidpointList_P v{} - 中間点ごとの値一覧", env!("CARGO_PKG_VERSION")),
+            information: format!(
+                "MidpointList_P v{} - 中間点ごとの値一覧",
+                env!("CARGO_PKG_VERSION")
+            ),
         }
     }
 
@@ -64,6 +93,16 @@ impl GenericPlugin for MidpointListPlugin {
                 }
             }
             Err(error) => tracing::error!("ウィンドウハンドルを取得できません: {error}"),
+        }
+
+        // フォーカス変更・オブジェクト更新・シーン変更を監視する。
+        // コールバック内では読み取りをせず、GUI側でまとめて確認する。
+        for event in [
+            EventType::UpdateObject,
+            EventType::ChangeFocusObject,
+            EventType::ChangeEditScene,
+        ] {
+            registry.register_event_listener(event, on_host_event);
         }
 
         *self.window.lock() = Some(window);

@@ -6,27 +6,72 @@ use crate::{
     track,
 };
 use aviutl2::generic::{ObjectHandle, ReadSection};
+use std::time::Instant;
 
-pub fn load_focused() -> Result<LoadedObject, String> {
+/// 選択オブジェクトの監視結果。
+pub enum PollResult {
+    Unchanged,
+    NoSelection,
+    Loaded(LoadedObject),
+}
+
+/// 選択状態を軽く監視する。
+/// `check_alias` が true のときだけ、同じオブジェクトの内容も確認する。
+pub fn poll_focused(
+    current: Option<&LoadedObject>,
+    check_alias: bool,
+) -> Result<PollResult, String> {
     if !EDIT_HANDLE.is_ready() {
         return Err("AviUtl2の編集情報がまだ利用できません".into());
     }
 
+    // 編集情報は読み取りセクションに入る前に取得する。
     let scene_id = EDIT_HANDLE.get_edit_info().scene_id;
-    EDIT_HANDLE
-        .call_read_section(move |read| load_from_read(read, scene_id))
-        .map_err(|error| format!("読み取りセクションを開始できません: {error}"))?
+    let known_handle = current.map(|object| object.handle);
+    let known_scene = current.map(|object| object.scene_id);
+    let known_alias = current.map(|object| object.alias_raw.clone());
+
+    let started = Instant::now();
+    let result = EDIT_HANDLE
+        .call_read_section(move |read| {
+            let focused = read
+                .get_focused_object()
+                .map_err(|error| format!("フォーカス中のオブジェクトを取得できません: {error}"))?;
+
+            let Some(handle) = focused else {
+                return Ok(PollResult::NoSelection);
+            };
+
+            let selection_changed = known_handle != Some(handle) || known_scene != Some(scene_id);
+            if !selection_changed && !check_alias {
+                return Ok(PollResult::Unchanged);
+            }
+
+            let alias_raw = read
+                .get_object_alias(handle)
+                .map_err(|error| format!("オブジェクト情報を取得できません: {error}"))?;
+
+            if !selection_changed && known_alias.as_deref() == Some(alias_raw.as_str()) {
+                return Ok(PollResult::Unchanged);
+            }
+
+            load_from_read(read, handle, scene_id, alias_raw).map(PollResult::Loaded)
+        })
+        .map_err(|error| format!("読み取りセクションを開始できません: {error}"))?;
+
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(100) {
+        aviutl2::tracing::warn!("MidpointList_P: オブジェクト監視・読み込みに {:?} かかりました", elapsed);
+    }
+    result
 }
 
-fn load_from_read(read: &ReadSection, scene_id: i32) -> Result<LoadedObject, String> {
-    let handle = read
-        .get_focused_object()
-        .map_err(|error| format!("フォーカス中のオブジェクトを取得できません: {error}"))?
-        .ok_or_else(|| "オブジェクトが選択されていません".to_string())?;
-
-    let alias_raw = read
-        .get_object_alias(handle)
-        .map_err(|error| format!("オブジェクト情報を取得できません: {error}"))?;
+fn load_from_read(
+    read: &ReadSection,
+    handle: ObjectHandle,
+    scene_id: i32,
+    alias_raw: String,
+) -> Result<LoadedObject, String> {
     let (frames, parsed_effects) = model::parse_alias(&alias_raw);
 
     if frames.len() < 2 {
@@ -39,13 +84,7 @@ fn load_from_read(read: &ReadSection, scene_id: i32) -> Result<LoadedObject, Str
         let mut tracks = Vec::new();
 
         for (item_name, raw) in items {
-            // TrackInfoを取得する。これには移動方法・パラメーター・時間制御の情報が含まれる。
-            let info = match read.get_object_track_info(
-                handle,
-                &effect_name,
-                effect_index,
-                &item_name,
-            ) {
+            let info = match read.get_object_track_info(handle, &effect_name, effect_index, &item_name) {
                 Ok(info) => info,
                 Err(_) => continue,
             };
@@ -59,8 +98,6 @@ fn load_from_read(read: &ReadSection, scene_id: i32) -> Result<LoadedObject, Str
                         item_name,
                         original_raw: raw,
                         points: Vec::new(),
-                        movement: None,
-                        movement_setting: None,
                         decimals: 2,
                         readonly_reason: Some(reason),
                         parsed_track: None,
@@ -77,22 +114,13 @@ fn load_from_read(read: &ReadSection, scene_id: i32) -> Result<LoadedObject, Str
                 .map(|(frame, value)| PointValue { frame, value })
                 .collect();
 
-            let movement = parsed
-                .movement
-                .as_ref()
-                .map(|movement| movement.name.clone());
-            let movement_setting = Some(parsed.flag.bits().to_string());
-            let decimals = parsed.precision;
-
             tracks.push(TrackItem {
                 effect_name: effect_name.clone(),
                 effect_index,
                 item_name,
                 original_raw: raw,
                 points,
-                movement,
-                movement_setting,
-                decimals,
+                decimals: parsed.precision,
                 readonly_reason: None,
                 parsed_track: Some(parsed),
             });
@@ -135,72 +163,63 @@ fn load_from_read(read: &ReadSection, scene_id: i32) -> Result<LoadedObject, Str
     })
 }
 
-pub fn apply(object: &LoadedObject) -> Result<usize, String> {
+/// 1トラックバーの値を書き込み、本体が実際に保存した文字列を返す。
+/// 書き込み後の読み戻しも同じ編集セクション内で行う。
+pub fn write_track(
+    handle: ObjectHandle,
+    track: &TrackItem,
+    expected_raw: String,
+    replacement: String,
+) -> Result<String, String> {
     if !EDIT_HANDLE.is_ready() {
         return Err("AviUtl2の編集情報が利用できません".into());
     }
 
-    let handle: ObjectHandle = object.handle;
-    let expected_alias = object.alias_raw.clone();
-
-    let jobs: Vec<(String, usize, String, String, String)> = object
-        .effects
-        .iter()
-        .flat_map(|effect| {
-            effect
-                .tracks
-                .iter()
-                .filter(|track| track.is_dirty())
-                .map(move |track| {
-                    (
-                        effect.name.clone(),
-                        effect.index,
-                        track.item_name.clone(),
-                        track.original_raw.clone(),
-                        track.to_raw(),
-                    )
-                })
-        })
-        .filter(|(_, _, _, old, new)| old != new)
-        .collect();
-
-    if jobs.is_empty() {
-        return Ok(0);
-    }
+    let effect = track.effect_name.clone();
+    let index = track.effect_index;
+    let item = track.item_name.clone();
 
     EDIT_HANDLE
-        .call_edit_section(move |edit| -> Result<usize, String> {
+        .call_edit_section(move |edit| -> Result<String, String> {
             if !edit.object_exists(handle) {
-                return Err("対象オブジェクトが存在しません。再読み込みしてください".into());
+                return Err("対象オブジェクトが存在しません".into());
             }
 
-            let current_alias = edit
-                .get_object_alias(handle)
+            let current = edit
+                .get_object_effect_item(handle, &effect, index, &item)
                 .map_err(|error| error.to_string())?;
-            if current_alias != expected_alias {
-                return Err("読み込み後にオブジェクトが変更されています。再読み込みしてください".into());
+
+            if current != expected_raw {
+                return Err(format!(
+                    "{effect} / {item} はAviUtl2側で変更されています。編集を中止しました"
+                ));
             }
 
-            let mut written = 0;
-            for (effect, index, item, expected, replacement) in jobs {
-                let current = edit
-                    .get_object_effect_item(handle, &effect, index, &item)
-                    .map_err(|error| error.to_string())?;
+            edit.set_object_effect_item(handle, &effect, index, &item, &replacement)
+                .map_err(|error| format!("{effect} / {item} の書き込みに失敗: {error}"))?;
 
-                if current != expected {
-                    return Err(format!(
-                        "{effect} / {item} が読み込み後に変更されています。書き込みを中止しました"
-                    ));
-                }
-
-                edit.set_object_effect_item(handle, &effect, index, &item, &replacement)
-                    .map_err(|error| {
-                        format!("{effect} / {item} の書き込みに失敗: {error}")
-                    })?;
-                written += 1;
-            }
-
-            Ok(written)
+            edit.get_object_effect_item(handle, &effect, index, &item)
+                .map_err(|error| format!("{effect} / {item} の書き込み後の読み戻しに失敗: {error}"))
         })
         .map_err(|error| format!("編集セクションを開始できません: {error}"))?
+}
+
+/// 本体が保存した値をトラック情報とともに解析し直す。
+pub fn read_track(
+    handle: ObjectHandle,
+    track: &TrackItem,
+    actual_raw: String,
+) -> Result<track::TrackValue, String> {
+    let effect = track.effect_name.clone();
+    let index = track.effect_index;
+    let item = track.item_name.clone();
+
+    EDIT_HANDLE
+        .call_read_section(move |read| {
+            let info = read
+                .get_object_track_info(handle, &effect, index, &item)
+                .map_err(|error| format!("{effect} / {item} のトラック情報を取得できません: {error}"))?;
+            track::parse(&actual_raw, &info)
+        })
+        .map_err(|error| format!("読み取りセクションを開始できません: {error}"))?
 }
